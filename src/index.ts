@@ -573,13 +573,22 @@ export default class OidcPlugin
         .then(async () => {
           const client = await plugin.clientPromise;
 
+          const scope = plugin.config.scope || 'openid email profile';
+
           const authorizationUrl = client.authorizationUrl({
-            scope: plugin.config.scope || 'openid email profile',
+            scope,
             state: req.params.loginRequestId,
             redirect_uri: new URL(
               'oidc/callback',
               plugin.config.publicUrl,
             ).toString(),
+            // Per OpenID Connect Core, `offline_access` is ignored unless
+            // `prompt=consent` is present. Without it the refresh token may
+            // be bound to the browser session on the OIDC server and stop
+            // working once that session ends.
+            ...(scope.split(' ').includes('offline_access')
+              ? {prompt: 'consent'}
+              : {}),
           });
 
           res.redirect(authorizationUrl);

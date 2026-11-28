@@ -92,7 +92,10 @@ async function readFileEx(
 }
 
 class FileSessionStorage implements ISessionStorage {
-  constructor(private path: string, private fnClose: () => Promise<void>) {}
+  constructor(
+    private path: string,
+    private fnClose: () => Promise<void>,
+  ) {}
 
   public async close(): Promise<void> {
     return this.fnClose();
@@ -104,7 +107,7 @@ class FileSessionStorage implements ISessionStorage {
     expires_sec: number,
   ): Promise<void> {
     const fName = path.join(this.path, btoa(key) + SESSION_FILE_EXT);
-    const fData = `${Date.now() + 100 * expires_sec}\n${JSON.stringify(
+    const fData = `${Date.now() + 1000 * expires_sec}\n${JSON.stringify(
       value,
       null,
       2,
@@ -125,10 +128,42 @@ class FileSessionStorage implements ISessionStorage {
       return null;
     }
   }
+
+  public async delete(key: string): Promise<void> {
+    const fName = path.join(this.path, btoa(key) + SESSION_FILE_EXT);
+    await fs.rm(fName, {force: true});
+  }
+
+  // File storage is meant for a single verdaccio process, so an in-process
+  // lock is enough.
+  private locks = new Map<string, number>();
+
+  public async lock(
+    key: string,
+    ttl_ms: number,
+  ): Promise<(() => Promise<void>) | null> {
+    const now = Date.now();
+    const expiresAt = this.locks.get(key);
+    if (expiresAt != null && expiresAt > now) {
+      return null;
+    }
+
+    const lockExpiresAt = now + ttl_ms;
+    this.locks.set(key, lockExpiresAt);
+
+    return async () => {
+      if (this.locks.get(key) === lockExpiresAt) {
+        this.locks.delete(key);
+      }
+    };
+  }
 }
 
 class FileTokenStorage implements ITokenStorage {
-  constructor(private path: string, private fnClose: () => Promise<void>) {}
+  constructor(
+    private path: string,
+    private fnClose: () => Promise<void>,
+  ) {}
 
   public close(): Promise<void> {
     return this.fnClose();

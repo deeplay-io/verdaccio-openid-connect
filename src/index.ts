@@ -8,7 +8,7 @@ import {
   RemoteUser,
   JWTSignOptions,
 } from '@verdaccio/types';
-import {Issuer, Client, TokenSet} from 'openid-client';
+import {Issuer, Client, TokenSet, errors} from 'openid-client';
 import asyncRetry = require('async-retry');
 import * as express from 'express';
 import {Express, Response} from 'express';
@@ -48,6 +48,12 @@ type RemoteUserEx = RemoteUser & {sid: string};
 
 const TOKEN_BEARER = 'Bearer';
 
+/** How long a session refresh lock is held at most. */
+const REFRESH_LOCK_TTL_MS = 15_000;
+/** How long to wait for another instance to refresh a session. */
+const REFRESH_WAIT_TIMEOUT_MS = 20_000;
+const REFRESH_POLL_INTERVAL_MS = 100;
+
 export default class OidcPlugin
   implements IPluginAuth<OidcPluginConfig>, IPluginMiddleware<OidcPluginConfig>
 {
@@ -61,6 +67,7 @@ export default class OidcPlugin
   private ss!: ISessionStorage;
   private ts!: ITokenStorage;
   private sessionTtl!: number;
+  private refreshing = new Map<string, Promise<TokenSet | null>>();
 
   constructor(
     config: OidcPluginConfig,
@@ -71,7 +78,7 @@ export default class OidcPlugin
     if (this.config.oidcPluginInstance != null) {
       return this.options.config.oidcPluginInstance;
     }
-    
+
     this.options.config.middlewares = {
       ...appOptions.config.middlewares,
       'openid-connect': {oidcPluginInstance: this},
@@ -89,18 +96,17 @@ export default class OidcPlugin
       sessionExpiresIn == null || sessionExpiresIn === 'never'
         ? '30d'
         : sessionExpiresIn;
+    // In seconds, as jsonwebtoken treats numeric `expiresIn`. `ms` returns
+    // milliseconds.
     this.sessionTtl = Number.isNaN(+sessionTtl)
-      ? ms(sessionTtl)
+      ? Math.round(ms(sessionTtl) / 1000)
       : +sessionTtl;
 
     if (this.config.redisUri) {
       const rs = NewRedisStorage(this.config.redisUri);
       this.ss = rs.ss;
       this.ts = rs.ts;
-    } else if (
-      this.config.fsSessionStorePath &&
-      this.config.fsTokenStorePath
-    ) {
+    } else if (this.config.fsSessionStorePath && this.config.fsTokenStorePath) {
       const rs = NewFileStorage(
         this.logger,
         this.config.fsSessionStorePath,
@@ -114,23 +120,21 @@ export default class OidcPlugin
       );
     }
 
-    this.clientPromise = asyncRetry(
-      () => Issuer.discover(this.config.issuer),
-      {
-        forever: true,
-        maxTimeout: 30_000,
-        onRetry: (err, attempt) => {
-          this.logger.error(
-            {err, attempt},
-            'Failed to discover issuer, retrying [@{attempt}]: @{!err.message}\n@{err.stack}',
-          );
-        },
+    this.clientPromise = asyncRetry(() => Issuer.discover(this.config.issuer), {
+      forever: true,
+      maxTimeout: 30_000,
+      onRetry: (err, attempt) => {
+        this.logger.error(
+          {err, attempt},
+          'Failed to discover issuer, retrying [@{attempt}]: @{!err.message}\n@{err.stack}',
+        );
       },
-    ).then(
+    }).then(
       issuer =>
         new issuer.Client({
           client_id: process.env.OIDC_CLIENT_ID || this.config.clientId,
-          client_secret: process.env.OIDC_CLIENT_SECRET || this.config.clientSecret,
+          client_secret:
+            process.env.OIDC_CLIENT_SECRET || this.config.clientSecret,
           redirect_uris: [
             new URL('oidc/callback', this.config.publicUrl).toString(),
           ],
@@ -156,7 +160,9 @@ export default class OidcPlugin
     } else if ('clientPromise' in this) {
       return this;
     } else {
-      throw new Error(`Unable to find plugin instance. This = ${JSON.stringify(this)}`);
+      throw new Error(
+        `Unable to find plugin instance. This = ${JSON.stringify(this)}`,
+      );
     }
   }
 
@@ -207,6 +213,114 @@ export default class OidcPlugin
     return plugin.ss.set(`session:${sessionId}`, tokenSet, plugin.sessionTtl);
   }
 
+  /**
+   * Refreshes an expired session so that only one refresh request per session
+   * reaches the OIDC server at a time, across concurrent requests and across
+   * verdaccio instances sharing the storage.
+   *
+   * The OIDC server may rotate the refresh token on every use. If several
+   * requests refreshed concurrently with the same refresh token, the session
+   * could end up storing an already rotated refresh token, and presenting it
+   * later makes the server revoke the whole grant, forcing the user to log in
+   * again.
+   *
+   * Returns null if the session no longer exists or can't be refreshed.
+   */
+  private refreshSession(
+    sessionId: string,
+    username: string,
+  ): Promise<TokenSet | null> {
+    let plugin = this.getInstance();
+
+    let promise = plugin.refreshing.get(sessionId);
+    if (promise == null) {
+      promise = this.doRefreshSession(sessionId, username).finally(() => {
+        plugin.refreshing.delete(sessionId);
+      });
+      plugin.refreshing.set(sessionId, promise);
+    }
+    return promise;
+  }
+
+  private async doRefreshSession(
+    sessionId: string,
+    username: string,
+  ): Promise<TokenSet | null> {
+    let plugin = this.getInstance();
+
+    const sessionKey = `session:${sessionId}`;
+    const deadline = Date.now() + REFRESH_WAIT_TIMEOUT_MS;
+
+    while (true) {
+      const release = await plugin.ss.lock(
+        `lock:${sessionKey}`,
+        REFRESH_LOCK_TTL_MS,
+      );
+
+      if (release != null) {
+        try {
+          // another instance may have refreshed the session while we were
+          // waiting for the lock
+          const tokenSetObj = await plugin.ss.get(sessionKey);
+          if (tokenSetObj == null) {
+            return null;
+          }
+          let tokenSet = new TokenSet(tokenSetObj);
+          if (!tokenSet.expired()) {
+            return tokenSet;
+          }
+
+          plugin.logger.info(
+            {username},
+            'Refreshing expired session for @{username}',
+          );
+
+          const client = await plugin.clientPromise;
+          try {
+            tokenSet = await client.refresh(tokenSet);
+          } catch (err) {
+            if (
+              err instanceof errors.OPError &&
+              err.error === 'invalid_grant'
+            ) {
+              plugin.logger.warn(
+                {username, err: err.message},
+                'Session of @{username} is no longer valid, removing it: @{err}',
+              );
+              await plugin.ss.delete(sessionKey);
+              return null;
+            }
+            throw err;
+          }
+
+          await this.saveSession(sessionId, tokenSet);
+          return tokenSet;
+        } finally {
+          await release();
+        }
+      }
+
+      if (Date.now() > deadline) {
+        throw new Error(
+          `Timed out waiting for another instance to refresh session of ${username}`,
+        );
+      }
+
+      await new Promise(resolve =>
+        setTimeout(resolve, REFRESH_POLL_INTERVAL_MS),
+      );
+
+      const tokenSetObj = await plugin.ss.get(sessionKey);
+      if (tokenSetObj == null) {
+        return null;
+      }
+      const tokenSet = new TokenSet(tokenSetObj);
+      if (!tokenSet.expired()) {
+        return tokenSet;
+      }
+    }
+  }
+
   public authenticate(user: string, password: string, cb: AuthCallback): void {
     let plugin = this.getInstance();
 
@@ -233,14 +347,12 @@ export default class OidcPlugin
           return;
         }
         if (tokenSet.expired()) {
-          plugin.logger.info(
-            {username},
-            'Refreshing expired session for @{username}',
-          );
-
-          const client = await plugin.clientPromise;
-          tokenSet = await client.refresh(tokenSet);
-          await this.saveSession(sessionId, tokenSet);
+          const refreshed = await this.refreshSession(sessionId, username);
+          if (refreshed == null) {
+            cb(null, false);
+            return;
+          }
+          tokenSet = refreshed;
         }
 
         plugin.logger.info({username}, 'Authenticated @{username}');
@@ -335,7 +447,10 @@ export default class OidcPlugin
 
       this.authenticate(name, sid, (err, groups) => {
         if (err) {
-          plugin.logger.error({err}, 'auth error: @{!err.message}\n@{err.stack}');
+          plugin.logger.error(
+            {err},
+            'auth error: @{!err.message}\n@{err.stack}',
+          );
           return next(err);
         }
         if (!groups) {
@@ -399,7 +514,8 @@ export default class OidcPlugin
               'requested_token_type ':
                 'urn:ietf:params:oauth:token-type:refresh_token',
               client_id: process.env.OIDC_CLIENT_ID || plugin.config.clientId,
-              client_secret: process.env.OIDC_CLIENT_SECRET || plugin.config.clientSecret,
+              client_secret:
+                process.env.OIDC_CLIENT_SECRET || plugin.config.clientSecret,
               subject_token: subjectToken,
               subject_token_type:
                 'urn:ietf:params:oauth:token-type:access_token',
@@ -534,7 +650,6 @@ export default class OidcPlugin
     tokenSet: TokenSet,
     auth: IBasicAuth<OidcPluginConfig>,
   ): Promise<Tokens> {
-
     await this.saveSession(sessionId, tokenSet);
     const username = this.getUsername(tokenSet);
     const userroles = this.getRoles(tokenSet);

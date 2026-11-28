@@ -1,3 +1,4 @@
+import {randomUUID} from 'crypto';
 import {ISessionStorage, ITokenStorage} from './types';
 import {Redis} from 'ioredis';
 import {createPool, Pool} from 'generic-pool';
@@ -105,6 +106,31 @@ class RedisSessionStorage implements ISessionStorage {
 
     const rv = JSON.parse(rawData);
     return rv;
+  }
+
+  public async delete(key: string): Promise<void> {
+    await this.redis.del(key);
+  }
+
+  public async lock(
+    key: string,
+    ttl_ms: number,
+  ): Promise<(() => Promise<void>) | null> {
+    const owner = randomUUID();
+    const result = await this.redis.set(key, owner, 'PX', ttl_ms, 'NX');
+    if (result !== 'OK') {
+      return null;
+    }
+
+    return async () => {
+      // delete the lock only if we still own it
+      await this.redis.eval(
+        "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
+        1,
+        key,
+        owner,
+      );
+    };
   }
 }
 

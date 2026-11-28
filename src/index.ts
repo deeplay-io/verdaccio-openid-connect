@@ -702,6 +702,13 @@ function signPayload(
     notBefore: '1', // Make sure the time will not rollback :)
     ...options,
   };
+  // jsonwebtoken rejects options explicitly set to undefined, e.g. a missing
+  // `security.api.jwt.sign.expiresIn` meaning "token does not expire"
+  for (const key of Object.keys(opts)) {
+    if (opts[key] === undefined) {
+      delete opts[key];
+    }
+  }
   return new Promise(function (resolve, reject) {
     jwt.sign(payload, secretOrPrivateKey, opts, (error: any, token: any) =>
       error ? reject(error) : resolve(token),

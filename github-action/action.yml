@@ -1,0 +1,69 @@
+name: Verdaccio OIDC login
+description: >
+  Authenticates npm in a GitHub Actions job to a Verdaccio registry using the
+  job's OIDC token (verdaccio-openid-connect `githubActions` option). No secrets
+  needed; the job must have `permissions: id-token: write`.
+
+inputs:
+  registry:
+    description: Registry URL, e.g. https://npm.example.com/
+    required: true
+  audience:
+    description:
+      Token audience configured in the registry. Defaults to the registry URL
+      without the trailing slash.
+    required: false
+    default: ''
+  scopes:
+    description:
+      Space-separated package scopes to resolve from the registry, e.g. "@foo
+      @bar". If empty, only the auth token is configured.
+    required: false
+    default: ''
+
+outputs:
+  token:
+    description:
+      The token used for the registry. Short-lived; also exported as
+      NODE_AUTH_TOKEN.
+    value: ${{ steps.login.outputs.token }}
+
+runs:
+  using: composite
+  steps:
+    - id: login
+      shell: bash
+      env:
+        REGISTRY: ${{ inputs.registry }}
+        AUDIENCE: ${{ inputs.audience }}
+        SCOPES: ${{ inputs.scopes }}
+      run: |
+        set -euo pipefail
+
+        if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+          echo "::error::No OIDC token available. Add 'permissions: id-token: write' to the job."
+          exit 1
+        fi
+
+        registry="${REGISTRY%/}/"
+        audience="${AUDIENCE:-${REGISTRY%/}}"
+
+        token="$(curl -fsSL \
+          -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+          --get --data-urlencode "audience=${audience}" \
+          "${ACTIONS_ID_TOKEN_REQUEST_URL}" | jq -r .value)"
+        echo "::add-mask::${token}"
+
+        # respect .npmrc set up by actions/setup-node
+        npmrc="${NPM_CONFIG_USERCONFIG:-$HOME/.npmrc}"
+        host="${registry#*://}"
+        {
+          echo "//${host}:_authToken=${token}"
+          for scope in ${SCOPES}; do
+            echo "${scope}:registry=${registry}"
+          done
+        } >> "$npmrc"
+
+        echo "NODE_AUTH_TOKEN=${token}" >> "$GITHUB_ENV"
+        echo "token=${token}" >> "$GITHUB_OUTPUT"
+        echo "Configured ${npmrc} for ${registry}"

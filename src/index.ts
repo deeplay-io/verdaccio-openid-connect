@@ -20,6 +20,10 @@ import {URL} from 'url';
 import {ISessionStorage, ITokenStorage} from './types';
 import {NewRedisStorage} from './redis';
 import {NewFileStorage} from './fs';
+import {GithubActionsConfig, GithubActionsVerifier} from './githubActions';
+
+/** Group of users authenticated by a GitHub Actions OIDC token. */
+const GITHUB_ACTIONS_GROUP = 'github-actions';
 
 type OidcPluginConfig = {
   publicUrl: string;
@@ -35,6 +39,9 @@ type OidcPluginConfig = {
   fsTokenStorePath?: string;
 
   accessTokenAuth?: boolean;
+
+  /** Trust OIDC tokens of GitHub Actions workflows, see README. */
+  githubActions?: GithubActionsConfig;
 
   oidcPluginInstance: OidcPlugin;
 };
@@ -68,6 +75,7 @@ export default class OidcPlugin
   private ts!: ITokenStorage;
   private sessionTtl!: number;
   private refreshing = new Map<string, Promise<TokenSet | null>>();
+  private githubActions?: GithubActionsVerifier;
 
   constructor(
     config: OidcPluginConfig,
@@ -101,6 +109,10 @@ export default class OidcPlugin
     this.sessionTtl = Number.isNaN(+sessionTtl)
       ? Math.round(ms(sessionTtl) / 1000)
       : +sessionTtl;
+
+    if (this.config.githubActions != null) {
+      this.githubActions = new GithubActionsVerifier(this.config.githubActions);
+    }
 
     if (this.config.redisUri) {
       const rs = NewRedisStorage(this.config.redisUri);
@@ -413,6 +425,34 @@ export default class OidcPlugin
       }
 
       const jwtRaw = authorizationParts[1];
+
+      if (
+        plugin.githubActions != null &&
+        GithubActionsVerifier.isGithubActionsToken(jwtRaw)
+      ) {
+        plugin.githubActions.verify(jwtRaw).then(
+          claims => {
+            const name = `github:${claims.repository}`;
+            plugin.logger.debug(
+              {name, ref: claims.ref, runId: claims.run_id},
+              'Authenticated GitHub Actions workflow of @{name} (@{ref}, run @{runId})',
+            );
+            req.remote_user = helpers.createRemoteUser(name, [
+              GITHUB_ACTIONS_GROUP,
+            ]);
+            next();
+          },
+          err => {
+            plugin.logger.warn(
+              {err: err.message},
+              'Rejected GitHub Actions token: @{err}',
+            );
+            next(new Error('invalid GitHub Actions token'));
+          },
+        );
+        return;
+      }
+
       let jwtPayload = undefined;
 
       try {

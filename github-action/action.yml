@@ -1,8 +1,9 @@
 name: Verdaccio OIDC login
 description: >
   Authenticates npm in a GitHub Actions job to a Verdaccio registry using the
-  job's OIDC token (verdaccio-openid-connect `githubActions` option). No secrets
-  needed; the job must have `permissions: id-token: write`.
+  job's OIDC token (verdaccio-openid-connect `githubActions` option), which is
+  exchanged for a registry token valid for `githubActions.tokenTtl`, 1 hour by
+  default. No secrets needed; the job needs the `id-token: write` permission.
 
 inputs:
   registry:
@@ -24,7 +25,8 @@ inputs:
 outputs:
   token:
     description:
-      The token used for the registry. Short-lived; also exported as
+      The token used for the registry, valid for the registry's
+      `githubActions.tokenTtl` (1 hour by default). Also exported as
       NODE_AUTH_TOKEN.
     value: ${{ steps.login.outputs.token }}
 
@@ -48,11 +50,32 @@ runs:
         registry="${REGISTRY%/}/"
         audience="${AUDIENCE:-${REGISTRY%/}}"
 
-        token="$(curl -fsSL \
+        oidc_token="$(curl -fsSL \
           -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
           --get --data-urlencode "audience=${audience}" \
           "${ACTIONS_ID_TOKEN_REQUEST_URL}" | jq -r .value)"
-        echo "::add-mask::${token}"
+        echo "::add-mask::${oidc_token}"
+
+        # The OIDC token lives only a few minutes, exchange it for a registry
+        # token that lives longer.
+        response="$(mktemp)"
+        status="$(curl -sS --retry 3 -o "$response" -w '%{http_code}' \
+          -X POST -H "Authorization: Bearer ${oidc_token}" \
+          "${registry}oidc/github-actions/token")"
+        if [ "$status" = 200 ]; then
+          token="$(jq -r .token "$response")"
+          echo "::add-mask::${token}"
+          expires_in="$(jq -r .expiresIn "$response")"
+          echo "Got a registry token valid for ${expires_in}s"
+        elif [ "$status" = 404 ]; then
+          # registry with an older plugin version
+          echo "::warning::${registry} does not support token exchange, using the OIDC token that expires in a few minutes. Upgrade verdaccio-openid-connect to 3.3.0 or later."
+          token="${oidc_token}"
+        else
+          echo "::error::Token exchange at ${registry} failed with HTTP ${status}: $(head -c 500 "$response")"
+          exit 1
+        fi
+        rm -f "$response"
 
         # respect .npmrc set up by actions/setup-node
         npmrc="${NPM_CONFIG_USERCONFIG:-$HOME/.npmrc}"

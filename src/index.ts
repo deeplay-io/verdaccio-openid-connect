@@ -24,6 +24,13 @@ import {GithubActionsConfig, GithubActionsVerifier} from './githubActions';
 
 /** Group of users authenticated by a GitHub Actions OIDC token. */
 const GITHUB_ACTIONS_GROUP = 'github-actions';
+/**
+ * Value of the `typ` claim of npm tokens issued in exchange for a GitHub
+ * Actions OIDC token. Such tokens have no session, see
+ * `exchangeGithubActionsToken`.
+ */
+const GITHUB_ACTIONS_TOKEN_TYPE = 'github-actions';
+const DEFAULT_GITHUB_ACTIONS_TOKEN_TTL = '1h';
 
 type OidcPluginConfig = {
   publicUrl: string;
@@ -41,7 +48,13 @@ type OidcPluginConfig = {
   accessTokenAuth?: boolean;
 
   /** Trust OIDC tokens of GitHub Actions workflows, see README. */
-  githubActions?: GithubActionsConfig;
+  githubActions?: GithubActionsConfig & {
+    /**
+     * Lifetime of npm tokens issued in exchange for GitHub Actions OIDC
+     * tokens: seconds or an `ms` string. Defaults to 1h.
+     */
+    tokenTtl?: string | number;
+  };
 
   oidcPluginInstance: OidcPlugin;
 };
@@ -52,6 +65,10 @@ type Tokens = {
 };
 
 type RemoteUserEx = RemoteUser & {sid: string};
+
+type GithubActionsTokenPayload = RemoteUser & {
+  typ: typeof GITHUB_ACTIONS_TOKEN_TYPE;
+};
 
 const TOKEN_BEARER = 'Bearer';
 
@@ -76,6 +93,8 @@ export default class OidcPlugin
   private sessionTtl!: number;
   private refreshing = new Map<string, Promise<TokenSet | null>>();
   private githubActions?: GithubActionsVerifier;
+  /** In seconds. */
+  private githubActionsTokenTtl!: number;
 
   constructor(
     config: OidcPluginConfig,
@@ -106,12 +125,19 @@ export default class OidcPlugin
         : sessionExpiresIn;
     // In seconds, as jsonwebtoken treats numeric `expiresIn`. `ms` returns
     // milliseconds.
-    this.sessionTtl = Number.isNaN(+sessionTtl)
-      ? Math.round(ms(sessionTtl) / 1000)
-      : +sessionTtl;
+    this.sessionTtl = toSeconds(sessionTtl);
 
     if (this.config.githubActions != null) {
       this.githubActions = new GithubActionsVerifier(this.config.githubActions);
+      const tokenTtl = toSeconds(
+        this.config.githubActions.tokenTtl ?? DEFAULT_GITHUB_ACTIONS_TOKEN_TTL,
+      );
+      if (!(tokenTtl > 0)) {
+        throw new Error(
+          `invalid githubActions.tokenTtl: ${this.config.githubActions.tokenTtl}`,
+        );
+      }
+      this.githubActionsTokenTtl = tokenTtl;
     }
 
     if (this.config.redisUri) {
@@ -432,7 +458,7 @@ export default class OidcPlugin
       ) {
         plugin.githubActions.verify(jwtRaw).then(
           claims => {
-            const name = `github:${claims.repository}`;
+            const name = githubActionsUsername(claims.repository);
             plugin.logger.debug(
               {name, ref: claims.ref, runId: claims.run_id},
               'Authenticated GitHub Actions workflow of @{name} (@{ref}, run @{runId})',
@@ -466,6 +492,30 @@ export default class OidcPlugin
 
       if (!jwtPayload) {
         return next(new Error('unable to verify jwt bearer token'));
+      }
+
+      if (
+        typeof jwtPayload === 'object' &&
+        jwtPayload.typ === GITHUB_ACTIONS_TOKEN_TYPE
+      ) {
+        // Issued by exchangeGithubActionsToken: has no session, the claims are
+        // trusted because they are signed with our secret. Stop accepting such
+        // tokens as soon as GitHub Actions trust is turned off.
+        const {name, real_groups} = jwtPayload as GithubActionsTokenPayload;
+        if (
+          plugin.githubActions == null ||
+          typeof name !== 'string' ||
+          !name ||
+          !Array.isArray(real_groups)
+        ) {
+          plugin.logger.warn(
+            {name},
+            'Rejected GitHub Actions npm token of @{name}',
+          );
+          return next(new Error('invalid GitHub Actions npm token'));
+        }
+        req.remote_user = helpers.createRemoteUser(name, real_groups);
+        return next();
       }
 
       const {sid, name, real_groups} = jwtPayload as RemoteUserEx;
@@ -532,6 +582,15 @@ export default class OidcPlugin
     auth: IBasicAuth<OidcPluginConfig>,
   ): void {
     let plugin = this.getInstance();
+
+    if (plugin.githubActions != null) {
+      app.post('/oidc/github-actions/token', (req, res, next) => {
+        Promise.resolve()
+          .then(() => this.exchangeGithubActionsToken(req, res, auth))
+          .catch(next);
+      });
+    }
+
     app.put(
       '/-/user/org.couchdb.user::userId',
       express.json(),
@@ -687,6 +746,59 @@ export default class OidcPlugin
     });
   }
 
+  /**
+   * Exchanges a GitHub Actions OIDC token for an npm token of the same user.
+   *
+   * GitHub Actions OIDC tokens live only a few minutes, and npm reads its
+   * token once, so a job could not install packages if a lot of time passes
+   * between getting the token and `npm ci` (e.g. a slow `docker build`). The
+   * issued token lives for `githubActions.tokenTtl` and needs no session.
+   */
+  private async exchangeGithubActionsToken(
+    req: express.Request,
+    res: Response,
+    auth: IBasicAuth<OidcPluginConfig>,
+  ): Promise<void> {
+    let plugin = this.getInstance();
+    const verifier = plugin.githubActions!;
+
+    const [scheme, token] = (req.headers.authorization ?? '').split(' ', 2);
+    if (scheme !== TOKEN_BEARER || !token) {
+      this.unauthorized(res, 'Bearer GitHub Actions OIDC token is required.');
+      return;
+    }
+
+    let claims;
+    try {
+      claims = await verifier.verify(token);
+    } catch (err: any) {
+      plugin.logger.warn(
+        {err: err.message},
+        'Rejected GitHub Actions token: @{err}',
+      );
+      this.unauthorized(res, 'Invalid GitHub Actions token.');
+      return;
+    }
+
+    const name = githubActionsUsername(claims.repository);
+    const payload: GithubActionsTokenPayload = {
+      ...createRemoteUser(name, [GITHUB_ACTIONS_GROUP]),
+      typ: GITHUB_ACTIONS_TOKEN_TYPE,
+    };
+    const expiresIn = plugin.githubActionsTokenTtl;
+    // no `notBefore` unlike signPayload: the token is used right away
+    const npmToken = jwt.sign(payload, auth.config.secret, {expiresIn});
+
+    plugin.logger.info(
+      {name, ref: claims.ref, runId: claims.run_id, expiresIn},
+      'Issued npm token for GitHub Actions workflow of @{name} (@{ref}, run @{runId}) for @{expiresIn}s',
+    );
+    res
+      .status(200)
+      .set('Content-Type', 'application/json')
+      .end(JSON.stringify({token: npmToken, expiresIn}));
+  }
+
   private unauthorized(res: Response, msg: string): void {
     let plugin = this.getInstance();
     plugin.logger.trace({msg}, 'Unauthorized access: @{msg}');
@@ -721,6 +833,15 @@ export default class OidcPlugin
 
     return {npmToken, webToken};
   }
+}
+
+function githubActionsUsername(repository: string): string {
+  return `github:${repository}`;
+}
+
+/** Seconds or an `ms` string to seconds, as jsonwebtoken treats `expiresIn`. */
+function toSeconds(value: string | number): number {
+  return Number.isNaN(+value) ? Math.round(ms(String(value)) / 1000) : +value;
 }
 
 function createRemoteUser(name: string, pluginGroups: string[]): RemoteUser {

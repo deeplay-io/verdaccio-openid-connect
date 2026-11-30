@@ -34,10 +34,28 @@ auth:
       # optional, defaults to [private, internal]: workflows of public
       # repositories may run code from forks
       # repositoryVisibility: [private, internal]
+      # optional, defaults to 1h: lifetime of registry tokens issued in
+      # exchange for OIDC tokens (seconds or a string like `30m`)
+      # tokenTtl: 1h
 ```
 
 A job authenticated this way acts as user `github:<owner>/<repo>` in group
 `github-actions`, e.g. it is matched by `$authenticated`.
+
+GitHub OIDC tokens live only a few minutes, so the job exchanges its token for a
+registry token valid for `tokenTtl`:
+
+```
+POST /oidc/github-actions/token
+Authorization: Bearer <GitHub Actions OIDC token>
+
+200 {"token": "<registry token>", "expiresIn": 3600}
+```
+
+The registry token has no session and can't be revoked before it expires, but it
+carries only the `github-actions` group, whose access is checked against the
+config on every request. The registry also accepts OIDC tokens directly, as
+older versions of the action use them.
 
 In a workflow:
 
@@ -55,5 +73,7 @@ jobs:
       - run: npm ci
 ```
 
-The token lives only a few minutes, so add the step right before the npm
-commands that need the registry.
+The token is valid for the registry's `tokenTtl` (1 hour by default), so the
+step can go anywhere in the job before the npm commands, including ones run
+inside `docker build`. It also sets `NODE_AUTH_TOKEN` and outputs the token as
+`token`.

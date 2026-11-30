@@ -5,10 +5,12 @@
   "repository": "deeplay-io/verdaccio-openid-connect",
   "main": "lib/index.js",
   "files": [
-    "lib"
+    "lib",
+    "!lib/**/*.test.*"
   ],
   "scripts": {
     "build": "tsc",
+    "test": "tsc && node --test --test-force-exit 'lib/**/*.test.js'",
     "prepublishOnly": "npm run build"
   },
   "lint-staged": {
